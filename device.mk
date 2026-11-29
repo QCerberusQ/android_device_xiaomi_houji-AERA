@@ -22,9 +22,10 @@ $(call inherit-product, vendor/twrp/config/common.mk)
 # Device-specific Aera configuration
 $(call inherit-product-if-exists, $(DEVICE_PATH)/aera_houji.mk)
 
-# Playback audio is disabled; media uses the core silent PCM bridge.
+# Protected PCM playback uses the lightweight stock primary HAL host.
 PRODUCT_PACKAGES += \
-    aera-audio-null-bridge \
+    aera-audio-bridge \
+    aera-agm-service \
     aera-houji-pd-mapper
 
 # AERA's native UI provider owns QMI data sessions and their storage leases.

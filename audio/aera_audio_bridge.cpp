@@ -243,6 +243,8 @@ bool BackendReady() {
 
 bool StartBackend() {
   if (IsFastbootd()) return false;
+  // A rerun would first revoke readiness, so never re-bootstrap a ready backend.
+  if (BackendReady()) return true;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(50);
   if (__system_property_set("ctl.start", "aera-audio-bootstrap") != 0)

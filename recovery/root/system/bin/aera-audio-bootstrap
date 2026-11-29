@@ -2,6 +2,8 @@
 # Init owns optional audio startup; shared ADSP/mapper preparation stays intact.
 . /system/bin/aera-houji-common.sh
 STOCK_ROOT=/mnt/aera-audio-stock
+DLKM=$STOCK_ROOT/vendor_dlkm
+MODULES=/vendor/etc/aera/houji-audio.modules
 umask 022
 
 READY=vendor.houji.audio.ready
@@ -9,7 +11,14 @@ BACKEND_SHA=d44a02e78bc063af96d6f599bee244852b73bacad0732cec0e0814d599b8fedd
 SUCCESS=0
 STARTED=
 
+# Never keep the temporary vendor_dlkm dm mount held across image flashing.
+release_modules() {
+    awk -v t="$DLKM" '$2 == t {found=1} END {exit !found}' /proc/mounts || return 0
+    umount "$DLKM"
+}
+
 cleanup() {
+    release_modules
     if [ "$SUCCESS" = 0 ]; then
         setprop "$READY" 0
         for service in $STARTED; do
@@ -46,13 +55,31 @@ require_hardware() {
     [ -n "$adsp" ] || fail 'No unique ADSP remote processor.'
     [ "$(cat "$adsp/state" 2>/dev/null)" = running ] || fail 'ADSP is not running.'
     [ -e /sys/class/power_supply/battery ] || fail 'ADSP battery service is unavailable.'
-    require_modules frpc-adsprpc.ko audio_pkt_dlkm.ko q6_dlkm.ko \
-        pinctrl_lpi_dlkm.ko stub_dlkm.ko machine_dlkm.ko cs35l41_dlkm.ko
+    require_modules frpc-adsprpc.ko
     for attempt in $(seq 1 30); do
         [ -c /dev/adsprpc-smd ] && break
         sleep 0.1
     done
     [ -c /dev/adsprpc-smd ] || fail 'FastRPC /dev/adsprpc-smd is unavailable.'
+}
+
+# Encrypted HyperOS already runs ADSP here: audio_prm clocks must exist before
+# pinctrl_lpi lets the early va-macro bind, so the manifest keeps it last.
+load_audio_modules() {
+    local module name
+    [ -s "$MODULES" ] && [ -r "$MODULES" ] || fail 'Audio module manifest is unavailable.'
+    mount_ro "/dev/block/mapper/vendor_dlkm$SLOT" "$DLKM" erofs
+    while read -r module; do
+        case "$module" in ''|'#'*) continue ;; esac
+        name=$(printf '%s' "${module%.ko}" | tr '-' '_')
+        awk -v m="$name" '$1 == m {found=1} END {exit !found}' /proc/modules && continue
+        [ -f "$DLKM/lib/modules/$module" ] || fail "Missing audio module: $module"
+        insmod "$DLKM/lib/modules/$module" 2>> /tmp/recovery.log || module_live "$module" ||
+            fail "Cannot load audio module: $module"
+    done < "$MODULES"
+    release_modules || fail 'Cannot release the temporary vendor_dlkm mount.'
+    require_modules audio_pkt_dlkm.ko q6_dlkm.ko pinctrl_lpi_dlkm.ko stub_dlkm.ko \
+        machine_dlkm.ko cs35l41_dlkm.ko
 }
 
 backend_valid() {
@@ -112,6 +139,14 @@ require_hardware
 SLOT=$(getprop ro.boot.slot_suffix)
 case "$SLOT" in _a|_b) ;; *) fail "Invalid active slot: $SLOT" ;; esac
 
+# Post_Decrypt bind-mounts /sdcard last; DFE binds it when /data mounts.
+for attempt in $(seq 1 50); do
+    awk '$2 == "/sdcard" {found=1} END {exit !found}' /proc/mounts && break
+    [ "$attempt" != 50 ] || fail 'Primary storage is not ready.'
+    require_ready
+    sleep 0.1
+done
+
 mkdir -p "$STOCK_ROOT" || fail 'Cannot create stock runtime directory.'
 
 # Only temporary ROM covers are rejected; RAM recovery aliases are permitted.
@@ -127,6 +162,7 @@ for attempt in $(seq 1 50); do
 done
 require_ready
 require_hardware
+load_audio_modules
 
 for part in vendor system odm; do
     mount_ro "/dev/block/mapper/$part$SLOT" "$STOCK_ROOT/$part" erofs
