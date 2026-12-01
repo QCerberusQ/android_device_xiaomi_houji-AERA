@@ -5,6 +5,7 @@ STOCK_ROOT=/mnt/aera-audio-stock
 DLKM=$STOCK_ROOT/vendor_dlkm
 MODULES=/vendor/etc/aera/houji-audio.modules
 GPRBUS=/sys/bus/gprbus/devices
+PKT_PENDING=/tmp/aera-audio-pkt.pending
 umask 022
 
 READY=vendor.houji.audio.ready
@@ -12,10 +13,26 @@ BACKEND_SHA=d44a02e78bc063af96d6f599bee244852b73bacad0732cec0e0814d599b8fedd
 SUCCESS=0
 STARTED=
 
-# Never keep the temporary vendor_dlkm dm mount held across image flashing.
+# Never keep the temporary vendor_dlkm dm mount held across image flashing or
+# an ADSP restart, and never unmount one this worker did not create.
+DLKM_OWNED=0
+dlkm_mounted() {
+    awk -v t="$DLKM" '$2 == t {found=1} END {exit !found}' /proc/mounts
+}
+
+acquire_modules() {
+    dlkm_mounted || DLKM_OWNED=1
+    mount_ro "/dev/block/mapper/vendor_dlkm$SLOT" "$DLKM" erofs
+}
+
 release_modules() {
-    awk -v t="$DLKM" '$2 == t {found=1} END {exit !found}' /proc/mounts || return 0
-    umount "$DLKM"
+    local result
+    result=0
+    if [ "$DLKM_OWNED" = 1 ] && dlkm_mounted; then
+        umount "$DLKM" || result=1
+    fi
+    DLKM_OWNED=0
+    return "$result"
 }
 
 cleanup() {
@@ -68,17 +85,40 @@ require_hardware() {
 # audio_pkt inserted while ADSP runs probes its existing GPR service and then
 # resets to INIT ("dev is in reset"); GPR re-adds services only when the glink
 # edge probes. Restart ADSP once through the adsp-loader node init already uses,
-# before q6_dlkm, any LPASS module or the card can bind.
+# before q6_dlkm, any LPASS module or the card can bind. adsp-loader ignores the
+# rproc_shutdown result, so only new GPR device instances (sysfs gives each a
+# new inode) prove the restart. The driver link precedes probe and a failed
+# probe removes it, so the new audio_pkt service must stay bound for a poll.
+gpr_instance() {
+    stat -L -c %i "$GPRBUS/$1" 2>/dev/null
+}
+
 restart_adsp_for_audio_pkt() {
-    local attempt
-    [ "$(cat "$ADSP/state" 2>/dev/null)" = running ] || return 0
+    local attempt pkt prm new_pkt new_prm now seen
+    [ "$(cat "$ADSP/state" 2>/dev/null)" = running ] || fail 'ADSP stopped after audio_pkt was inserted.'
     [ -w /sys/kernel/boot_adsp/ssr ] || fail 'ADSP restart node is unavailable.'
+    pkt=$(gpr_instance gprsvc:audio-pkt:2:17)
+    prm=$(gpr_instance gprsvc:q6prm:2:7)
+    # Without both current instances a new one cannot be told apart.
+    case "$pkt" in ''|*[!0-9]*) fail 'No current audio_pkt GPR instance before the ADSP restart.' ;; esac
+    case "$prm" in ''|*[!0-9]*) fail 'No current q6prm GPR instance before the ADSP restart.' ;; esac
     log 'Restarting ADSP once so audio_pkt binds its re-added GPR service.'
     echo 1 > /sys/kernel/boot_adsp/ssr || fail 'Cannot request the ADSP restart.'
+    seen=
     for attempt in $(seq 1 100); do
-        [ "$(cat "$ADSP/state" 2>/dev/null)" = running ] &&
-            [ -e "$GPRBUS/gprsvc:audio-pkt:2:17/driver" ] &&
-            [ -e "$GPRBUS/gprsvc:q6prm:2:7" ] && return 0
+        now=
+        if [ "$(cat "$ADSP/state" 2>/dev/null)" = running ]; then
+            new_pkt=$(gpr_instance gprsvc:audio-pkt:2:17)
+            new_prm=$(gpr_instance gprsvc:q6prm:2:7)
+            [ -n "$new_pkt" ] && [ "$new_pkt" != "$pkt" ] &&
+                [ -n "$new_prm" ] && [ "$new_prm" != "$prm" ] &&
+                [ -e "$GPRBUS/gprsvc:audio-pkt:2:17/driver" ] && now=$new_pkt:$new_prm
+        fi
+        if [ -n "$now" ] && [ "$now" = "$seen" ]; then
+            rm -f "$PKT_PENDING" || fail 'Cannot clear the pending ADSP restart.'
+            return 0
+        fi
+        seen=$now
         sleep 0.1
     done
     fail 'ADSP did not recover with a bound audio_pkt GPR service.'
@@ -89,16 +129,24 @@ restart_adsp_for_audio_pkt() {
 load_audio_modules() {
     local module name
     [ -s "$MODULES" ] && [ -r "$MODULES" ] || fail 'Audio module manifest is unavailable.'
-    mount_ro "/dev/block/mapper/vendor_dlkm$SLOT" "$DLKM" erofs
+    acquire_modules
     while read -r module; do
         case "$module" in ''|'#'*) continue ;; esac
         name=$(printf '%s' "${module%.ko}" | tr '-' '_')
+        # An earlier run whose restart was never verified may have left audio_pkt
+        # in INIT; later runs neither insert it nor request another restart.
+        [ "$name" != audio_pkt_dlkm ] || [ ! -e "$PKT_PENDING" ] ||
+            fail 'An earlier audio_pkt ADSP restart was never verified.'
         awk -v m="$name" '$1 == m {found=1} END {exit !found}' /proc/modules && continue
         [ -f "$DLKM/lib/modules/$module" ] || fail "Missing audio module: $module"
-        if insmod "$DLKM/lib/modules/$module" 2>> /tmp/recovery.log; then
-            [ "$name" != audio_pkt_dlkm ] || restart_adsp_for_audio_pkt
-        else
-            module_live "$module" || fail "Cannot load audio module: $module"
+        [ "$name" != audio_pkt_dlkm ] || : > "$PKT_PENDING" ||
+            fail 'Cannot record the pending ADSP restart.'
+        insmod "$DLKM/lib/modules/$module" 2>> /tmp/recovery.log || module_live "$module" ||
+            fail "Cannot load audio module: $module"
+        if [ "$name" = audio_pkt_dlkm ]; then
+            release_modules || fail 'Cannot release the temporary vendor_dlkm mount.'
+            restart_adsp_for_audio_pkt
+            acquire_modules
         fi
     done < "$MODULES"
     release_modules || fail 'Cannot release the temporary vendor_dlkm mount.'
